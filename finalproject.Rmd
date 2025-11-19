@@ -1,0 +1,384 @@
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+library(plotly)
+library(tidyverse)
+library(janitor)
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(gganimate)
+library(lubridate)
+library(tigris)
+library(sf)
+library(scales)
+```
+
+
+## Group: Nabhan Arif, Anupam Pradeep, Justin Maroldi, Calvin Peloso
+## Datasets used: Unemployment Rate in California provided by FRED and California Violent Crime Rate provided by data.gov.
+```{r data}
+violentcrime <- read_xlsx("violentcrime.xlsx")
+Unemployment <- read.csv("unemployment.csv")
+violentcrime_clean1 <- violentcrime  %>% remove_empty() %>% remove_constant()
+```
+
+## Cleaning the Violent Crime Dataset
+Ostensibly, the violent crime dataset contains 70 observations for each geographical area- one for each of the 5 strata (aggravated assault, forcible rape, murder and non-negligent manslaughter, robbery, and total violent crime) for each of the 14 years (2000-2013). Each geographical area should be uniquely identified by a geotype value- a FIPS state code, a region ID, a FIPS county code, or a FIPS place code. However, if we check how many observations there actually are for each geotype value, we get
+```{r table1}
+violentcrime_clean1 %>% group_by(geotypevalue) %>% summarize(nobs=n()) %>% count(nobs) %>% rename(geotypes=n)
+```
+
+That's a lot of non-70's, but we can simplify things by noticing that the actual unique values for strata level name are
+```{r, outpi}
+unique(violentcrime_clean1$strata_level_name)
+```
+
+and that predictably, none of the "Jurisdiction does not report" observations have a "numerator" or "rate" listed, so they aren't really of use to us.
+```{r filter}
+violentcrime_clean1 %>% filter(strata_level_name == "Jurisdiction does not report") %>% select(numerator,rate) %>% unique
+```
+So we can filter out those observations, and when we do, the table reduces to
+
+```{r table2}
+violentcrime_clean2 <- violentcrime_clean1 %>% filter(strata_level_name != "Jurisdiction does not report")
+violentcrime_clean2 %>% group_by(geotypevalue) %>% summarize(nobs=n()) %>% count(nobs) %>% rename(geotypes=n)
+```
+
+Looking specifically at which geotye values don't have 70 observations:
+```{r filter2}
+violentcrime_clean2 %>% group_by(geotypevalue) %>% summarize(nobs=n(),'Name(s)'=paste(unique(geoname),collapse=", "),year_range=paste(range(as.integer(reportyear)),collapse="-")) %>% filter(nobs != 70)
+```
+We can immediately see that Angels city and Moraga town have been split between two values for different years, and that for 200-2009 Angelc City is misnamed as "Angels City city." Looking up a list of FIPS codes (geotype values are state FIPS codes for states region IDs for regions, county FIPS codes for counties, and place FIPS codes for places), we found that the actual codes (at least in the 2020 census) for the towns were 02122 and 49187, so that's what we will use for them in our clean data. We can also see that value (region ID) for the Notheast Sierra region has the same as the value (FIPS code) for the state of California. For simplicity, we will replace California's "06" with just a "6" in our clean data.
+
+As for Lake Elsinore, Orange, Porterville, and Weed cities, upon inspection we found that each had two observations per strata per year- and for each pair was equal except for the denominator (population) and (when existent) the statistics calculated  using the numerator and denominator columns. For three of the cities, it was easy to see which data to use and which to discard. For both Lake Elsinore and Porterville, only one of each pair had a denominator listed, while the other had NA in the denominator column, so we could just use the former. For Orange City, each pair had one observation with the denominator in the hundrends of thousands and the other in the low tens of thousands, and the dof_population column (which contains second records of populations from a different source than the denominator column) as well as a quick search online showed that Orange City's actual population was in the hundreds of thousands. Weed City was a bit tricker, as the paired denominators were closer together, but in every pair one was greater than 2900 and the other was either less than 2900 or NA, and the dof_column shows Weed City's population always being more than 2900, so we used the observations that were more consistent with the dof_population column.
+
+In addition to these fixes, we excluded areas for which all observations had NA listed as the numerator (number of crimes), since there was no data we were interested in for those areas. After making these changes, we were able to use pivot_wider to make to transform our dataset into one with one observation per year, per geographic area.
+
+
+```{r cleaning}
+violentcrime_clean4 <- violentcrime_clean2 %>% filter(geotypevalue %in% unique(violentcrime_clean2$geotypevalue[!is.na(violentcrime$numerator)]),!(geotypevalue %in% c(58240,83850) & is.na(denominator)),!(geotypevalue ==83850 & denominator<2900),!(geotypevalue ==53980 & denominator<100000)) %>% mutate(geotypevalue=case_when(geoname=="California"~"6",geotypevalue=="02132"~"02112",geotypevalue=="49194"~"49187",.default = geotypevalue)) %>% mutate(geoname=case_when(geoname=="Angels City city"~"Angels city",.default = geoname))
+
+violentcrime_wider <- violentcrime_clean4 %>% pivot_wider(id_cols = c(colnames(violentcrime_clean4)[1:8],"denominator","dof_population"),names_from = "strata_level_name",values_from = c("numerator",colnames(violentcrime_clean4)[13:19])) %>% remove_empty(which=c("rows", "cols")) %>% remove_constant()
+
+colnames(violentcrime_wider) <- make_clean_names(colnames(violentcrime_wider))
+```
+#Step to standardize both date variables with each other to make future plotting simpler
+```{r formatting}
+caur_data <- Unemployment %>%
+  mutate(DATE = as.Date(DATE, format = "%Y-%m-%d"))
+```
+
+```{r createcsv}
+#step to save cleaned data as new csv files (only run once)
+write.csv(violentcrime_wider, "crime_wider_cleaned.csv", row.names = FALSE)
+write.csv(Unemployment, "caur_cleaned.csv", row.names = FALSE)
+```
+
+#Below is the California unemployment rate graph over the past ~50ish years. It has higher unemployment values during recessions.
+```{r graph1}
+ggplot(caur_data, aes(x = DATE, y = CAUR)) +
+  geom_line(color = "#1f78b4", size = 1.2) +
+  labs(
+	title = "Unemployment Rate in California",
+	subtitle = "Tracking changes in unemployment over the years",
+	x = "Year",
+	y = "Unemployment Rate (%)"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+	plot.title = element_text(face = "bold", size = 18, color = "#4d4d4d"),
+	plot.subtitle = element_text(size = 14, color = "#4d4d4d"),
+	axis.title = element_text(face = "bold", color = "#4d4d4d"),
+	axis.text = element_text(size = 12, color = "#4d4d4d"),
+	panel.grid.major = element_line(color = "#e0e0e0"),
+	panel.grid.minor = element_line(color = "#f7f7f7")
+  )
+```
+
+#Made interactive plot with slider to change the year and find exact values for the unemployment graph in California. Also has interactive buttons of 1y, 5y, 10y, 20y, and All.
+```{r graph2}
+#library(plotly)
+#interactive plot of unemployment in california
+unemployment_plot <- ggplot(caur_data, aes(x = DATE, y = CAUR)) +
+  geom_line(color = "#1f78b4", size = 1.5) +  
+  labs(
+	title = "Unemployment Rate in California Over Time",
+	x = "Year",
+	y = "Unemployment Rate (%)"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+	plot.title = element_text(face = "bold", size = 18, color = "#4d4d4d"),
+	axis.title = element_text(face = "bold", color = "#4d4d4d"),
+	axis.text = element_text(size = 12),
+	panel.grid.major = element_line(color = "#e0e0e0"),
+	panel.grid.minor = element_line(color = "#f0f0f0")
+  )
+
+#making the interactive plot knittable
+interactive_plot <- plot_ly(
+  data = caur_data,
+  x = ~DATE,
+  y = ~CAUR,
+  type = 'scatter',
+  mode = 'lines',
+  line = list(color = "#1f78b4", width = 2)
+) %>%
+  layout(
+	title = list(
+  	text = "Unemployment Rate in California Over Time",
+  	font = list(size = 20, color = "#4d4d4d")
+	),
+	xaxis = list(
+  	title = "Year",
+  	rangeselector = list(
+    	buttons = list(
+      	list(count = 1, label = "1Y", step = "year", stepmode = "backward"),
+      	list(count = 5, label = "5Y", step = "year", stepmode = "backward"),
+      	list(count = 10, label = "10Y", step = "year", stepmode = "backward"),
+      	list(count = 20, label = "20Y", step = "year", stepmode = "backward"),
+      	list(step = "all", label = "All")
+    	)
+  	),
+  	rangeslider = list(visible = TRUE),
+  	type = "date"
+	),
+	yaxis = list(
+  	title = "Unemployment Rate (%)"
+	),
+	margin = list(t = 50, b = 40)
+  )
+#display the plot
+interactive_plot
+
+```
+
+#Since we have now visualized the unemployment data, let's visualize the crime rate over time now. We see that it has been falling for almost every year.
+
+```{r graph4}
+#summarizing mean crime rate by reportyear 
+violentcrime_by_year <- violentcrime_wider %>%
+  group_by(reportyear) %>%
+  summarize(mean_crime_rate = mean(rate_violent_crime_total, na.rm = TRUE))
+
+#plotting annual trend of violent crime rate over time
+ggplot(violentcrime_by_year, aes(x = as.numeric(reportyear), y = mean_crime_rate)) +
+  geom_line(color = "steelblue", size = 2) +
+  labs(title = "Violent Crime Rate Over Time", x = "Year", y = "Crime Rate")
+```
+
+#Graph to obtain the average number of aggravated assaults from the years 2000-2005. We see a dip in assaults in 5 years.
+``` {r graph5}
+#filtering crimes from certain years and obtaining the assault average
+violentcrime_avg <- violentcrime_wider %>%
+  filter(as.numeric(reportyear) >= 2000 & as.numeric(reportyear) <= 2005) %>%
+  group_by(reportyear = as.numeric(reportyear)) %>%
+  summarize(avg_aggravated_assault = mean(numerator_aggravated_assault, na.rm = TRUE))
+
+#plotting the average number of aggravated assaults
+ggplot(violentcrime_avg, aes(x = reportyear, y = avg_aggravated_assault)) +
+  geom_line(color = "blue") +
+  geom_point(color = "blue") +
+  labs(
+	title = "Average Number of Aggravated Assaults (2000-2005)",
+	x = "Year",
+	y = "Average Number of Aggravated Assaults"
+  ) +
+  theme_minimal()
+```
+# Graph to obtain the average number of robberies from the years 2000-2005. We see a unique pattern in robberies in the course of the 5 years.
+```{r graph6}
+#filtering crimes from certain years and obtaining the robbery average
+violentcrime_avg_robbery <- violentcrime_wider %>%
+  filter(as.numeric(reportyear) >= 2000 & as.numeric(reportyear) <= 2005) %>%
+  group_by(reportyear = as.numeric(reportyear)) %>%
+  summarize(avg_robbery = mean(numerator_robbery, na.rm = TRUE))
+
+#plotting the line graph of this
+ggplot(violentcrime_avg_robbery, aes(x = reportyear, y = avg_robbery)) +
+  geom_line(color = "green") +
+  geom_point(color = "green") +
+  labs(
+	title = "Average Number of Robberies (2000-2005)",
+	x = "Year",
+	y = "Average Number of Robberies"
+  ) +
+  theme_minimal()
+
+```
+
+#Graph to obtain the average number of forcible rapes from the years 2000-2005. We see a dip in forcible rapes in 5 years.
+```{r graph7}
+#filtering crimes from certain years and obtaining forcible rape average
+violentcrime_avg_rape <- violentcrime_wider %>%
+  filter(as.numeric(reportyear) >= 2000 & as.numeric(reportyear) <= 2005) %>%
+  group_by(reportyear = as.numeric(reportyear)) %>%
+  summarize(avg_rape = mean(numerator_forcible_rape, na.rm = TRUE))
+
+#plotting the line of forcible rape
+ggplot(violentcrime_avg_rape, aes(x = reportyear, y = avg_rape)) +
+  geom_line(color = "purple") +
+  geom_point(color = "purple") +
+  labs(
+	title = "Average Number of Forcible Rapes (2000-2005)",
+	x = "Year",
+	y = "Average Number of Forcible Rapes"
+  ) +
+  theme_minimal()
+```
+
+#Combined interactive plot to see the three different types of crimes overlayed with eachother. For the most part, every type of crime is either remaining somewhat steady, or decreasing steadily. 
+```{r graph8}
+#combined filtering for the 3 different crimes
+violentcrime_avg_3 <- violentcrime_wider %>%
+  filter(as.numeric(reportyear) >= 2000 & as.numeric(reportyear) <= 2005) %>%
+  group_by(reportyear = as.numeric(reportyear)) %>%
+  summarize(
+	avg_aggravated_assault = mean(numerator_aggravated_assault, na.rm = TRUE),
+	avg_robbery = mean(numerator_robbery, na.rm = TRUE),
+	avg_rape = mean(numerator_forcible_rape, na.rm = TRUE)
+  ) %>%
+  pivot_longer(cols = c(avg_aggravated_assault, avg_robbery, avg_rape),
+           	names_to = "crime_type",
+           	values_to = "average")
+
+#graphing the 3 together in an interactive plot
+gg <- ggplot(violentcrime_avg_3, aes(x = reportyear, y = average, color = crime_type)) +
+  geom_line(size = 1) +
+  geom_point(size = 3) +
+  labs(
+	title = "Average Number of Crimes by Type (2000-2005)",
+	x = "Year",
+	y = "Average Number of Crimes",
+	color = "Crime Type"
+  ) +
+  theme_minimal()
+
+#converting and displaying the graph
+interactive_plot <- ggplotly(gg)
+interactive_plot
+```
+
+#Average crime rate per region graph that excludes the NA values and includes all 14 regions in the dataset. We see that SoCal has the highest crime rate. This can be due to the fact that LA is located in SoCal.
+```{r graph9}
+#average violent crime rate per region
+violentcrime_by_region <- violentcrime_wider %>%
+  filter(!is.na(region_name)) %>%
+  group_by(region_name) %>%
+  summarize(mean_crime_rate = mean(rate_violent_crime_total, na.rm = TRUE))
+
+#graphing the average violent crime rate per region
+ggplot(violentcrime_by_region, aes(x = reorder(region_name, mean_crime_rate), y = mean_crime_rate, fill = mean_crime_rate)) +
+  geom_bar(stat = "identity") +
+  coord_flip() +
+  scale_fill_gradient(low = "lightblue", high = "darkred") +
+  labs(
+	title = "Average Violent Crime Rate by Region",
+	x = "Region",
+	y = "Crime Rate %",
+	fill = "Crime Rate"
+  ) +
+  theme_minimal()
+```
+
+#Graphing crime rate per specific region overlapped with California unemployment rate. We see that mostly every region's crime rate has been decreasing over the years. Keep in mind that the unemployment data is stagnant and only available to the entirety of California.
+```{r graph10}
+#preparing data
+unemployment_yearly <- Unemployment %>%
+  mutate(year = as.numeric(format(as.Date(DATE), "%Y"))) %>%
+  group_by(year) %>%
+  summarize(mean_unemployment_rate = mean(CAUR, na.rm = TRUE))
+#get average crime rate per region
+regional_data <- violentcrime_wider %>%
+  filter(!is.na(region_name)) %>%
+  group_by(reportyear, region_name) %>%
+  summarize(mean_crime_rate = mean(rate_violent_crime_total, na.rm = TRUE))
+#merging w unemployment data
+regional_combined <- inner_join(
+  regional_data %>% mutate(reportyear = as.numeric(reportyear)),
+  unemployment_yearly,
+  by = c("reportyear" = "year")
+)
+#overlayed comparison
+ggplot(regional_combined, aes(x = reportyear)) +
+  geom_line(aes(y = mean_crime_rate, color = "Crime Rate")) +
+  geom_line(aes(y = mean_unemployment_rate, color = "Unemployment Rate")) +
+  facet_wrap(~ region_name) +
+  labs(
+	title = "Violent Crime Rate vs. Unemployment by Region",
+	x = "Year",
+	y = "Rate",
+	color = "Metric"
+  ) +
+  theme_minimal() +
+  theme(
+	strip.text = element_text(size = 7),
+	plot.title = element_text(size = 14, face = "bold"),
+	axis.text.x = element_text(angle = 45, hjust = 1),
+  )
+
+```
+
+
+#Crime by offense and year. We can see that aggravated assaults and robberies are the most common type of crime while forcible rapes and murders are much less common. 
+``` {r graph11}
+violentcrime_wider %>%
+  group_by(reportyear) %>%
+  summarise(
+    aggravated_assault = sum(numerator_aggravated_assault, na.rm = TRUE),
+    forcible_rape = sum(numerator_forcible_rape, na.rm = TRUE),
+    murder = sum(numerator_murder_and_non_negligent_manslaughter, na.rm = TRUE),
+    robbery = sum(numerator_robbery, na.rm = TRUE)
+  ) %>%
+  pivot_longer(cols = -reportyear, names_to = "crime_type", values_to = "count") %>%
+  ggplot(aes(x = factor(reportyear), y = count, fill = crime_type)) +
+  geom_bar(stat = "identity", position = "stack") +
+  labs(x = "Year", y = "Count", title = "Severity of Crime per Year", fill = "Crime Type") +
+  theme_minimal() +
+  scale_y_continuous(name = "Crime Count", labels = scales::comma)
+
+```
+
+
+#Crime rates of counties before, during, and after recession years
+
+```{r graph12}
+county_shapes <- counties(class = "sf", cb = TRUE, progress = FALSE) %>% filter(STATEFP=="06") %>% mutate(geotypevalue=paste0(STATEFP,COUNTYFP))
+
+crime_shapes_CO <- violentcrime_wider %>% filter(geotype=="CO")  %>% inner_join(county_shapes,by=join_by(geotypevalue)) %>% st_as_sf()
+
+crime_shapes_CO %>% filter(reportyear %in% c("2000","2001","2002")) %>% ggplot(aes(fill=rate_violent_crime_total)) + geom_sf(aes(ids=geoname),color=NA)+scale_fill_viridis_c()+xlab("Rate of Total Violent Crime")+facet_wrap(vars(reportyear))
+
+crime_shapes_CO %>% filter(reportyear %in% c("2007","2008","2009")) %>% ggplot(aes(fill=rate_violent_crime_total)) + geom_sf(aes(ids=geoname),color=NA)+scale_fill_viridis_c()+xlab("Rate of Total Violent Crime")+facet_wrap(vars(reportyear))
+
+animated_plot <- crime_shapes_CO %>%
+  filter(reportyear %in% c(2000:2010)) %>%
+  ggplot(aes(fill = rate_violent_crime_total)) +
+  geom_sf(color = NA) +
+  scale_fill_viridis_c(name = "Violent Crime Rate") +
+  labs(
+    title = "Crime Rates in California Counties: {closest_state}",
+    subtitle = "Year: {closest_state}",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal() +
+  transition_states(
+    states = reportyear,
+    transition_length = 2,
+    state_length = 1
+  ) +
+  ease_aes('linear')
+
+animated_gif <- animate(
+  animated_plot,
+  nframes = 100,
+  fps = 10,
+  width = 800,
+  height = 600
+)
+
+```
+
+
